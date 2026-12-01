@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import os
 import shutil
 import threading
@@ -26,6 +27,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .config import Config
+from .layout import DirectorySource, LayoutSource
 from .oci import (
     INDEX_MEDIA_TYPE,
     MANIFEST_MEDIA_TYPE,
@@ -262,6 +264,9 @@ class Store:
                     tmp.unlink()
         # Re-hash the freshly written blob (streamed, so layers never have to
         # fit in memory) so a corrupt copy is caught before publication.
+        self._rehash_written(target, digest)
+
+    def _rehash_written(self, target: Path, digest: str) -> None:
         parsed = parse_digest(digest)
         if parsed is None:
             with contextlib.suppress(OSError):
@@ -291,40 +296,115 @@ class Store:
     def artifact_dir_for(self, version: str, arch: str) -> Path:
         return self.articles_dir / f"{version}-{arch}"
 
+    def _stream_to_file(
+        self, chunks: Any, destination: Path, digest: str, size: int
+    ) -> None:
+        """Write ``chunks`` to ``destination`` while checking size and digest.
+
+        Any mismatch removes the partially written file and raises
+        :class:`StoreError`, so a truncated or altered source is never kept.
+        """
+
+        parsed = parse_digest(digest)
+        if parsed is None:
+            raise StoreError(f"非法摘要 {digest!r}")
+        algorithm, expected_hex = parsed
+        hasher = hashlib.new(algorithm)
+        total = 0
+        try:
+            with destination.open("wb") as handle:
+                try:
+                    for chunk in chunks:
+                        total += len(chunk)
+                        if total > self.cfg.max_blob_bytes:
+                            raise StoreError(
+                                f"{digest} 超过允许大小，已中止写入"
+                            )
+                        hasher.update(chunk)
+                        handle.write(chunk)
+                except OSError as exc:
+                    raise StoreError(f"写入 {digest} 失败：{exc}") from exc
+                handle.flush()
+                os.fsync(handle.fileno())
+            if total != size:
+                raise StoreError(
+                    f"{digest} 大小不符（清单 {size}，实际 {total}）"
+                )
+            if hasher.hexdigest() != expected_hex:
+                raise StoreError(f"{digest} 摘要不符，留存内容已丢弃")
+            os.chmod(destination, 0o644)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                destination.unlink()
+            raise
+
+    def _discard_new_blob(self, digest: str, size: int) -> None:
+        """Remove a blob that this failed ingest newly added to the store."""
+
+        try:
+            target = blob_file(self.root, digest)
+        except ValueError:
+            return
+        with contextlib.suppress(OSError):
+            if target.is_file() and target.stat().st_size == size:
+                target.unlink()
+
     def record_artifact(
         self,
         report: VerificationReport,
         version: str,
         arch: str,
         origin_name: str,
+        source: LayoutSource | None = None,
     ) -> StoredArtifact:
-        """Copy a verified layout into the article store and index its blobs."""
+        """Retain a verified layout in the article store and blob store.
+
+        Bytes are streamed from the original directory or uncompressed tar, so
+        an archived artifact never needs a second full unpacked copy.  Only
+        objects that verified as ``ok`` are retained.  Each retained blob is
+        hashed while it is written and re-hashed after the commit; a size or
+        digest mismatch aborts the ingest and leaves no partial artifact.
+        """
 
         assert report.ok and report.arch == arch
-        source = report.root
+        layout = source or DirectorySource(report.root)
         destination = self.artifact_dir_for(version, arch)
         staging = self.articles_dir / f".tmp-{uuid.uuid4().hex}"
         staging.mkdir(parents=True)
+        retained: list[tuple[str, int]] = []
+        committed: list[tuple[str, int]] = []
         try:
             (staging / "blobs" / "sha256").mkdir(parents=True, exist_ok=True)
-            # Copy only verified, reachable blobs.
+            # Stream only verified, reachable blobs into the retained layout,
+            # checking the bytes actually written against the descriptor.
             for obj in report.objects:
-                if obj.status != "ok" or parse_digest(obj.digest) is None:
+                parsed = parse_digest(obj.digest)
+                if obj.status != "ok" or parsed is None:
                     continue
-                src = blob_file(source, obj.digest)
+                relative = f"blobs/{parsed[0]}/{parsed[1]}"
+                if obj.expected_size is None:
+                    raise StoreError(f"{obj.digest} 缺少预期大小")
                 dst = blob_file(staging, obj.digest)
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(src, dst)
-                os.chmod(dst, 0o644)
-            shutil.copyfile(source / "index.json", staging / "index.json")
-            shutil.copyfile(source / "oci-layout", staging / "oci-layout")
-            # Commit blobs into the content-addressed store only after the
-            # staging copy is complete; each write re-hashes its target.
-            for obj in report.objects:
-                if obj.status != "ok" or parse_digest(obj.digest) is None:
-                    continue
-                dst = blob_file(staging, obj.digest)
-                self.add_blob_file(dst, obj.digest, dst.stat().st_size)
+                try:
+                    self._stream_to_file(
+                        layout.iter_chunks(relative),
+                        dst,
+                        obj.digest,
+                        obj.expected_size,
+                    )
+                except (OSError, ValueError) as exc:
+                    raise StoreError(f"写入 {obj.digest} 失败：{exc}") from exc
+                retained.append((obj.digest, obj.expected_size))
+            try:
+                index_bytes = layout.read_bytes("index.json", self.cfg.max_json_bytes)
+            except (OSError, ValueError) as exc:
+                raise StoreError(f"无法留存 index.json：{exc}") from exc
+            if report.index_digest and make_digest("sha256", index_bytes) != report.index_digest:
+                raise StoreError("index.json 在核验后发生变化")
+            atomic_write_bytes(staging / "index.json", index_bytes)
+            marker = layout.read_bytes("oci-layout", self.cfg.max_json_bytes)
+            atomic_write_bytes(staging / "oci-layout", marker)
             atomic_write_json(
                 staging / "artifact.json",
                 {
@@ -338,9 +418,23 @@ class Store:
                     "verifiedAt": utcnow(),
                 },
             )
+            # Commit blobs into the shared content-addressed store only after
+            # the retained layout is complete.
+            for digest, size in retained:
+                if self.has_blob(digest):
+                    continue  # Shared with an earlier artifact: never remove.
+                self.add_blob_file(blob_file(staging, digest), digest, size)
+                committed.append((digest, size))
             if destination.exists():
                 shutil.rmtree(destination)
             os.replace(staging, destination)
+        except BaseException:
+            # The retained copy is discarded with ``staging``; also drop the
+            # blobs this ingest added to the shared store so a failed ingest
+            # leaves no partial trace behind.
+            for digest, size in committed:
+                self._discard_new_blob(digest, size)
+            raise
         finally:
             if staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)

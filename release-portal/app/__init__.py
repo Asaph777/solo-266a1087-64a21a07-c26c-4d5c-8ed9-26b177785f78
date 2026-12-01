@@ -25,6 +25,7 @@ from flask import (
 )
 
 from .config import Config, load_config
+from .layout import is_uncompressed_tar
 from .oci import (
     INDEX_MEDIA_TYPE,
     MANIFEST_MEDIA_TYPE,
@@ -56,6 +57,10 @@ LOCAL_ARTIFACT_SUFFIXES = (
     ".oci",
 )
 LOCAL_ARTIFACT_MARKERS = {"index.json", "oci-layout"}
+
+
+class UnusableArtifact(Exception):
+    """A selected local path cannot be used as an artifact."""
 
 
 # -- background reconciler ----------------------------------------------------
@@ -189,6 +194,18 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         cleanup: list[Path] = []
         try:
             for storage in uploads:
+                name = Path(storage.filename or "upload").name
+                if is_uncompressed_tar(name):
+                    # Keep the uncompressed tar as-is: it is read in place and
+                    # only the verified blobs are retained, so no full second
+                    # unpacked copy is written.  The name is preserved so the
+                    # in-place reader recognises the tar format.
+                    work = store.new_work_dir()
+                    cleanup.append(work)
+                    archive = work / f"upload{Path(name).suffix.lower()}"
+                    storage.save(archive)
+                    jobs.append((archive, classify_name(name), name))
+                    continue
                 work = store.new_work_dir()
                 cleanup.append(work)
                 name = Path(storage.filename or "upload").name
@@ -198,13 +215,21 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
                 if target is not None:
                     jobs.append((target, classify_name(name), name))
             for pick in picks:
-                path = resolve_local_artifact(cfg, pick)
+                try:
+                    path = resolve_local_artifact(cfg, pick)
+                except UnusableArtifact as exc:
+                    flash(f"本地产物不可用：{exc}", "error")
+                    continue
                 if path is None:
                     flash(f"本地产物不可用或不在允许目录内：{pick}", "error")
                     continue
                 # Directory names are classified before any copy happens.
                 name = path.name
                 if path.is_dir():
+                    jobs.append((path, classify_name(name), f"{pick}（{name}）"))
+                    continue
+                if is_uncompressed_tar(name):
+                    # Verify and ingest straight from the operator's tar.
                     jobs.append((path, classify_name(name), f"{pick}（{name}）"))
                     continue
                 work = store.new_work_dir()
@@ -238,10 +263,14 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             for pick in picks:
                 if not isinstance(pick, str):
                     return jsonify({"error": "paths 元素必须是字符串"}), 400
-                path = resolve_local_artifact(cfg, pick)
+                try:
+                    path = resolve_local_artifact(cfg, pick)
+                except UnusableArtifact as exc:
+                    return jsonify({"error": f"本地产物不可用：{exc}"}), 400
                 if path is None:
                     return jsonify({"error": f"本地产物不可用：{pick}"}), 400
-                if path.is_dir():
+                if path.is_dir() or is_uncompressed_tar(path.name):
+                    # Directories and uncompressed tars are read in place.
                     jobs.append((path, classify_name(path.name), pick))
                     continue
                 work = store.new_work_dir()
@@ -418,7 +447,10 @@ def _walk_digests(document: Any, store: Store) -> list[str]:
 
 def flash_result(result: Any, name: str) -> None:
     if result.outcome == OUTCOME_REJECTED:
-        flash(f"{name}：核验未通过 —— {result.detail}", "error")
+        if result.detail and result.detail.startswith("写入对象库失败"):
+            flash(f"{name}：入库写入失败 —— {result.detail}", "error")
+        else:
+            flash(f"{name}：核验未通过 —— {result.detail}", "error")
         return
     if result.outcome == OUTCOME_DUPLICATE:
         flash(f"{name}：{result.detail}", "warning")
@@ -433,15 +465,22 @@ def flash_result(result: Any, name: str) -> None:
 
 
 def resolve_local_artifact(cfg: Config, pick: str) -> Path | None:
-    """Resolve a server-side path, refusing anything outside the roots."""
+    """Resolve a server-side path, refusing anything outside the roots.
+
+    ``FileNotFoundError`` from ``resolve`` means the candidate does not exist;
+    other ``OSError`` values (for example ``ENOTDIR`` when a parent is a file)
+    are surfaced so the page can explain why the pick was unusable.
+    """
 
     candidate = Path(pick)
     if not candidate.is_absolute():
         candidate = cfg.artifact_dir / candidate
     try:
         resolved = candidate.resolve(strict=False)
-    except OSError:
+    except FileNotFoundError:
         return None
+    except OSError as exc:
+        raise UnusableArtifact(f"无法解析本地产物路径：{exc}") from exc
     allowed_roots = []
     for root in (cfg.artifact_dir, cfg.data_dir / "incoming"):
         try:

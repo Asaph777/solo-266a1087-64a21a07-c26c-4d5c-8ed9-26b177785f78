@@ -11,6 +11,8 @@
     产物文件名需含数字版号与架构，例如 <code>myapp-1.4.2-amd64.tar</code>、
     <code>myapp-1.4.2-arm64.tar</code>。每个架构单独构建，可一次提交多份；
     服务会逐个核对清单、config 与各层摘要。同一版号同一架构只保留首份核验通过的产物。
+    未压缩的 <code>.tar</code> 会直接就地按块读取并只留存核验通过的字节，不另解包整份副本；
+    <code>.tar.gz</code>/<code>.zip</code> 等压缩包仍先解压到临时目录。
   </p>
   <form method="post" action="{{ url_for('submit') }}" enctype="multipart/form-data" class="submit-form">
     <div class="form-row">

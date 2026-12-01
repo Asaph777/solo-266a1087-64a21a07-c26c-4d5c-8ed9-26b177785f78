@@ -24,7 +24,18 @@ from pathlib import Path
 from typing import Any
 
 from .config import Config
-from .oci import LayoutError, VerificationReport, find_layout_root, verify_layout
+from .layout import (
+    DirectorySource,
+    LayoutError,
+    LayoutSource,
+    TarSource,
+    is_uncompressed_tar,
+)
+from .oci import (
+    VerificationReport,
+    find_layout_root,
+    verify_source,
+)
 from .store import Store, StoreError, StoredArtifact
 from .util import utcnow
 from .versions import Classification, compare_versions, parse_version
@@ -102,14 +113,32 @@ class ReleaseManager:
 
     # -- verification ------------------------------------------------------
     def verify_directory(self, directory: Path) -> VerificationReport:
+        """Verify a layout directory, or an uncompressed tar, in place."""
+
         try:
-            root = find_layout_root(directory)
+            source = self.open_source(directory)
         except LayoutError as exc:
-            report = VerificationReport(root=directory, ok=False)
+            report = VerificationReport(root=Path(directory), ok=False)
             report.errors.append(str(exc))
             return report
-        return verify_layout(
-            root, self.cfg.max_blob_bytes, self.cfg.max_json_bytes
+        return self.verify_source(source)
+
+    def open_source(self, path: Path) -> LayoutSource:
+        """Open an artifact for reading without unpacking an uncompressed tar."""
+
+        candidate = Path(path)
+        if candidate.is_dir():
+            return DirectorySource(find_layout_root(candidate))
+        if candidate.is_file() and is_uncompressed_tar(candidate.name):
+            # Scan failures are carried on the source and reported by the
+            # verifier, so a truncated archive shows up as a verification
+            # failure instead of an exception.
+            return TarSource(candidate, self.cfg.max_uncompressed_bytes)
+        raise LayoutError("仅支持 OCI 布局目录或未压缩的 .tar 归档")
+
+    def verify_source(self, source: LayoutSource) -> VerificationReport:
+        return verify_source(
+            source, self.cfg.max_blob_bytes, self.cfg.max_json_bytes
         )
 
     def submit(
@@ -137,18 +166,33 @@ class ReleaseManager:
                 outcome=OUTCOME_REJECTED,
                 detail=f"不支持的架构 {arch}",
             )
-        return self.ingest(
-            version.text, arch, origin_name, self._safe_verify(directory, origin_name)
-        )
+        report, source = self._verify_with_source(directory, origin_name)
+        return self.ingest(version.text, arch, origin_name, report, source=source)
 
-    def _safe_verify(self, directory: Path, origin_name: str) -> VerificationReport:
+    def _verify_with_source(
+        self, directory: Path, origin_name: str
+    ) -> tuple[VerificationReport, LayoutSource | None]:
+        """Open and verify one artifact, keeping the source for ingest.
+
+        Opening the source once means an uncompressed tar is indexed a single
+        time; the verified bytes are then streamed straight from the archive
+        when the artifact is retained.
+        """
+
         try:
-            return self.verify_directory(directory)
+            source = self.open_source(Path(directory))
+        except LayoutError as exc:
+            report = VerificationReport(root=Path(directory), ok=False)
+            report.errors.append(str(exc))
+            return report, None
+        try:
+            report = self.verify_source(source)
         except Exception as exc:  # noqa: BLE001 - one artifact must not crash
             log.exception("verifying %s failed", origin_name)
-            report = VerificationReport(root=directory, ok=False)
+            report = VerificationReport(root=Path(directory), ok=False)
             report.errors.append(f"核验异常：{exc}")
-            return report
+            return report, None
+        return report, source
 
     def submit_many(
         self, items: list[tuple[Path, Classification, str]]
@@ -163,7 +207,9 @@ class ReleaseManager:
         """
 
         results: list[SubmissionResult] = []
-        prepared: list[tuple[Classification, str, VerificationReport | None]] = []
+        prepared: list[
+            tuple[Classification, str, VerificationReport | None, LayoutSource | None]
+        ] = []
         pending: list[tuple[int, Any]] = []
         for position, (directory, classification, origin_name) in enumerate(items):
             if (
@@ -172,21 +218,22 @@ class ReleaseManager:
                 or classification.arch not in self.cfg.arches
             ):
                 # Ingest() produces the canonical rejection message.
-                prepared.append((classification, origin_name, None))
+                prepared.append((classification, origin_name, None, None))
                 continue
             if self.cfg.sync_verify:
-                report = self._safe_verify(directory, origin_name)
-                prepared.append((classification, origin_name, report))
+                report, source = self._verify_with_source(directory, origin_name)
+                prepared.append((classification, origin_name, report, source))
             else:
                 future = self._pool.submit(
-                    self._safe_verify, directory, origin_name
+                    self._verify_with_source, directory, origin_name
                 )
                 pending.append((position, future))
-                prepared.append((classification, origin_name, None))
+                prepared.append((classification, origin_name, None, None))
         for position, future in pending:
-            classification, origin_name, _ = prepared[position]
-            prepared[position] = (classification, origin_name, future.result())
-        for classification, origin_name, report in prepared:
+            classification, origin_name, _, _ = prepared[position]
+            report, source = future.result()
+            prepared[position] = (classification, origin_name, report, source)
+        for classification, origin_name, report, source in prepared:
             version = classification.version
             arch = classification.arch
             if version is None or arch is None or arch not in self.cfg.arches:
@@ -208,6 +255,7 @@ class ReleaseManager:
                     report
                     if report is not None
                     else self._immediate_rejection(classification),
+                    source=source,
                 )
             )
         return results
@@ -224,6 +272,7 @@ class ReleaseManager:
         arch: str,
         origin_name: str,
         report: VerificationReport,
+        source: LayoutSource | None = None,
     ) -> SubmissionResult:
         if not report.ok:
             self.store.record_attempt(
@@ -280,7 +329,7 @@ class ReleaseManager:
             if duplicate is None:
                 try:
                     stored = self.store.record_artifact(
-                        report, version, arch, origin_name
+                        report, version, arch, origin_name, source=source
                     )
                 except (OSError, StoreError) as exc:
                     self.store.record_attempt(
@@ -372,7 +421,7 @@ class ReleaseManager:
                             raise StoreError(
                                 f"{arch} 架构的已存产物核验失败"
                             )
-                    published = self.store.publish_version(
+                    self.store.publish_version(
                         version, arches, reason="retry" if retry else "auto"
                     )
                 except (StoreError, OSError) as exc:

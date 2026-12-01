@@ -10,13 +10,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .config import normalize_arch
+from .layout import DirectorySource, LayoutError, LayoutSource
 
 INDEX_MEDIA_TYPE = "application/vnd.oci.image.index.v1+json"
 MANIFEST_MEDIA_TYPE = "application/vnd.oci.image.manifest.v1+json"
@@ -44,10 +43,6 @@ STATUS_READ = "unreadable"
 STATUS_BAD_REF = "invalid_descriptor"
 
 
-class LayoutError(Exception):
-    """Raised when no usable OCI layout can be found."""
-
-
 class _DuplicateKey(ValueError):
     pass
 
@@ -65,14 +60,6 @@ def load_json_bytes(data: bytes) -> Any:
     return json.loads(
         data.decode("utf-8"), object_pairs_hook=_no_duplicate_keys
     )
-
-
-def read_json_file(path: Path, limit: int) -> Any:
-    size = path.stat().st_size
-    if size > limit:
-        raise ValueError(f"{path.name} 超过允许大小 {limit} 字节")
-    with path.open("rb") as handle:
-        return load_json_bytes(handle.read(limit + 1))
 
 
 def parse_digest(value: Any) -> tuple[str, str] | None:
@@ -98,19 +85,22 @@ def blob_path(root: Path, algorithm: str, hexdigest: str) -> Path:
     return root / "blobs" / algorithm / hexdigest
 
 
-def hash_file(path: Path, algorithm: str, limit: int) -> tuple[str, int]:
+def hash_stream(chunks: Any, algorithm: str, limit: int) -> tuple[str, int]:
     hasher = hashlib.new(algorithm)
     total = 0
-    with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(1024 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > limit:
-                raise ValueError(f"blob 超过允许大小 {limit} 字节")
-            hasher.update(chunk)
+    for chunk in chunks:
+        total += len(chunk)
+        if total > limit:
+            raise ValueError(f"blob 超过允许大小 {limit} 字节")
+        hasher.update(chunk)
     return hasher.hexdigest(), total
+
+
+def hash_file(path: Path, algorithm: str, limit: int) -> tuple[str, int]:
+    with path.open("rb") as handle:
+        return hash_stream(
+            iter(lambda: handle.read(1024 * 1024), b""), algorithm, limit
+        )
 
 
 @dataclass
@@ -146,13 +136,6 @@ class VerificationReport:
         if self.ok:
             return "所有对象均存在且摘要一致"
         return "；".join(self.errors[:5]) or "核验失败"
-
-
-def _is_regular_file(path: Path) -> bool:
-    try:
-        return stat.S_ISREG(path.stat().st_mode)
-    except OSError:
-        return False
 
 
 def find_layout_root(base: Path) -> Path:
@@ -206,11 +189,19 @@ def _platform_arch(descriptor: dict[str, Any]) -> str | None:
 
 
 class _Verifier:
-    def __init__(self, root: Path, max_blob_bytes: int, max_json_bytes: int):
-        self.root = root
+    def __init__(
+        self,
+        source: LayoutSource,
+        max_blob_bytes: int,
+        max_json_bytes: int,
+        archive_error: str | None = None,
+    ):
+        self.source = source
+        self.root = source.root
         self.max_blob_bytes = max_blob_bytes
         self.max_json_bytes = max_json_bytes
-        self.report = VerificationReport(root=root, ok=False)
+        self.report = VerificationReport(root=self.root, ok=False)
+        self._archive_error = archive_error
         self._objects: dict[str, ObjectReport] = {}
         self._blob_cache: dict[str, tuple[bool, bytes | None]] = {}
         self._image_manifests: list[dict[str, Any]] = []
@@ -245,22 +236,33 @@ class _Verifier:
             if referrer not in existing.referenced_by:
                 existing.referenced_by.append(referrer)
             return existing
+        relative = f"blobs/{algorithm}/{hexdigest}"
         path = blob_path(self.root, algorithm, hexdigest)
+        try:
+            path_label = str(path.relative_to(self.root))
+        except ValueError:  # archive root is the tar file itself
+            path_label = relative
         obj = ObjectReport(
             digest=canonical,
             kind=kind,
-            path=str(path.relative_to(self.root)),
+            path=path_label,
             status=STATUS_MISSING,
             expected_size=size,
             referenced_by=[referrer],
         )
-        if not _is_regular_file(path):
-            obj.detail = "对象缺失" if not path.exists() else "对象不是普通文件"
+        if not self.source.is_file(relative):
+            obj.detail = (
+                "对象缺失"
+                if not self.source.exists(relative)
+                else "对象不是普通文件"
+            )
             self._objects[canonical] = obj
             self.report.objects.append(obj)
             return obj
         try:
-            actual_hex, actual_size = hash_file(path, algorithm, self.max_blob_bytes)
+            actual_hex, actual_size = self.source.hash(
+                relative, algorithm, self.max_blob_bytes
+            )
         except (OSError, ValueError) as exc:
             obj.status = STATUS_READ
             obj.detail = f"无法读取：{exc}"
@@ -294,8 +296,10 @@ class _Verifier:
             return None
         algorithm, hexdigest = parse_digest(obj.digest) or ("sha256", "")
         try:
-            raw = blob_path(self.root, algorithm, hexdigest).read_bytes()
-        except OSError as exc:
+            raw = self.source.read_bytes(
+                f"blobs/{algorithm}/{hexdigest}", self.max_json_bytes
+            )
+        except (OSError, ValueError) as exc:
             self.report.errors.append(f"无法读取 {obj.digest}：{exc}")
             return None
         self._blob_cache[obj.digest] = (True, raw)
@@ -320,13 +324,19 @@ class _Verifier:
 
     # -- traversal ---------------------------------------------------------
     def run(self) -> VerificationReport:
-        layout_marker = self.root / "oci-layout"
-        index_path = self.root / "index.json"
-        if not layout_marker.is_file():
+        if self._archive_error:
+            self.report.errors.append(self._archive_error)
+            return self._finish()
+        layout_marker = "oci-layout"
+        index_name = "index.json"
+        if not self.source.is_file(layout_marker):
             self.report.errors.append("缺少 oci-layout 标记文件")
         else:
             try:
-                marker = read_json_file(layout_marker, self.max_json_bytes)
+                raw_marker = self.source.read_bytes(
+                    layout_marker, self.max_json_bytes
+                )
+                marker = load_json_bytes(raw_marker)
                 if not isinstance(marker, dict):
                     self.report.errors.append("oci-layout 不是 JSON 对象")
                 elif marker.get("imageLayoutVersion") != "1.0.0":
@@ -337,11 +347,11 @@ class _Verifier:
                     self.report.checks.append("oci-layout 标记有效")
             except (OSError, ValueError, _DuplicateKey) as exc:
                 self.report.errors.append(f"oci-layout 无法解析：{exc}")
-        if not index_path.is_file():
+        if not self.source.is_file(index_name):
             self.report.errors.append("缺少 index.json")
             return self._finish()
         try:
-            raw_index = index_path.read_bytes()
+            raw_index = self.source.read_bytes(index_name, self.max_json_bytes)
             top = load_json_bytes(raw_index)
         except (OSError, ValueError, _DuplicateKey) as exc:
             self.report.errors.append(f"index.json 无法解析：{exc}")
@@ -555,7 +565,18 @@ class _Verifier:
 def verify_layout(
     root: Path, max_blob_bytes: int, max_json_bytes: int
 ) -> VerificationReport:
-    return _Verifier(root, max_blob_bytes, max_json_bytes).run()
+    return _Verifier(DirectorySource(root), max_blob_bytes, max_json_bytes).run()
+
+
+def verify_source(
+    source: LayoutSource, max_blob_bytes: int, max_json_bytes: int
+) -> VerificationReport:
+    """Verify a layout directory or an uncompressed tar without extracting."""
+
+    archive_error = getattr(source, "error", None)
+    return _Verifier(
+        source, max_blob_bytes, max_json_bytes, archive_error=archive_error
+    ).run()
 
 
 def blob_file(root: Path, digest: str) -> Path:
