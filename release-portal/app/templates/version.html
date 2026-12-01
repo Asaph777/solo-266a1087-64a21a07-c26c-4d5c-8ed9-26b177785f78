@@ -1,0 +1,107 @@
+{% extends "base.html" %}
+{% block title %}版本 {{ version }}{% endblock %}
+{% block content %}
+<p><a href="{{ url_for('index') }}">← 返回总览</a></p>
+
+<section class="card">
+  <div class="card-head">
+    <h2>版本 {{ version }}</h2>
+    {% if view %}
+      <div class="current">
+        {% if view.isCurrent %}
+          现行标签 <code>{{ tag }}</code> 指向此版本
+        {% elif view.missing %}
+          尚缺架构：<strong>{{ view.missing|join('、') }}</strong>
+        {% elif view.belowCurrent %}
+          低于现行版本，标签不会回退
+        {% else %}
+          架构齐全，等待发布
+        {% endif %}
+      </div>
+    {% endif %}
+  </div>
+  {% if entry.publishError %}
+    <div class="banner banner-error">
+      最近一次发布写入失败：{{ entry.publishError }}。现行标签保持不变；
+      重新提交该版已核验的产物（或点击下方"重试发布"）会再次尝试发布。
+    </div>
+  {% endif %}
+
+  <table class="arches">
+    <thead><tr><th>架构</th><th>清单摘要</th><th>config 摘要</th><th>核验时间</th><th>来源</th></tr></thead>
+    <tbody>
+      {% for arch in arches %}
+        {% set art = entry.arches.get(arch) %}
+        <tr>
+          <td>{{ arch }}</td>
+          {% if art %}
+            <td><code>{{ art.manifestDigest }}</code></td>
+            <td><code>{{ art.configDigest or '—' }}</code></td>
+            <td>{{ art.verifiedAt }}</td>
+            <td>{{ art.originName }}</td>
+          {% else %}
+            <td colspan="4" class="missing">缺失 —— 请提交 {{ arch }} 架构的产物</td>
+          {% endif %}
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <div class="actions">
+    {% if view and view.complete and not view.isCurrent and not view.belowCurrent %}
+      <form method="post" action="{{ url_for('retry_publish', version=version) }}">
+        <button type="submit">重试发布 / 重新核验已存产物</button>
+      </form>
+    {% endif %}
+  </div>
+</section>
+
+<section class="card">
+  <h2>最近核验记录</h2>
+  {% if attempts %}
+    <table class="attempts">
+      <thead><tr><th>时间</th><th>架构</th><th>产物</th><th>结果</th><th>说明</th></tr></thead>
+      <tbody>
+        {% for attempt in attempts %}
+        <tr>
+          <td>{{ attempt.at }}</td>
+          <td>{{ attempt.arch or '—' }}</td>
+          <td>{{ attempt.originName or '—' }}</td>
+          <td>
+            {% if attempt.outcome == 'accepted' %}<span class="pill pill-ok">通过</span>
+            {% elif attempt.outcome == 'duplicate' %}<span class="pill pill-warn">重复</span>
+            {% elif attempt.outcome == 'publish-failed' %}<span class="pill pill-error">发布失败</span>
+            {% else %}<span class="pill pill-missing">未通过</span>{% endif %}
+          </td>
+          <td>
+            {{ attempt.detail or '' }}
+            {% if attempt.errors %}
+              <ul class="errors">
+                {% for err in attempt.errors %}<li>{{ err }}</li>{% endfor %}
+              </ul>
+            {% endif %}
+            {% if attempt.objects %}
+              <details>
+                <summary>对象核验明细（{{ attempt.objects|length }}）</summary>
+                <ul class="objects">
+                  {% for obj in attempt.objects %}
+                    <li class="obj-{{ obj.status }}">
+                      <span class="obj-kind">{{ obj.kind }}</span>
+                      <code>{{ obj.digest }}</code>
+                      <span class="obj-status">{{ obj.status }}</span>
+                      {% if obj.detail %}<span class="obj-detail">{{ obj.detail }}</span>{% endif %}
+                    </li>
+                  {% endfor %}
+                </ul>
+              </details>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="hint">暂无记录。</p>
+  {% endif %}
+</section>
+{% endblock %}

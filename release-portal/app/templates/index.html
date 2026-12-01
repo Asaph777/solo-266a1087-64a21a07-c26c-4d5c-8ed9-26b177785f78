@@ -1,0 +1,109 @@
+{% extends "base.html" %}
+{% block title %}发布总览{% endblock %}
+{% block content %}
+{% if error %}
+  <div class="banner banner-error">状态读取失败：{{ error }}</div>
+{% endif %}
+
+<section class="card">
+  <h2>提交产物</h2>
+  <p class="hint">
+    产物文件名需含数字版号与架构，例如 <code>myapp-1.4.2-amd64.tar</code>、
+    <code>myapp-1.4.2-arm64.tar</code>。每个架构单独构建，可一次提交多份；
+    服务会逐个核对清单、config 与各层摘要。同一版号同一架构只保留首份核验通过的产物。
+  </p>
+  <form method="post" action="{{ url_for('submit') }}" enctype="multipart/form-data" class="submit-form">
+    <div class="form-row">
+      <label for="artifact">上传产物（OCI 布局目录打包的 tar/zip）</label>
+      <input id="artifact" type="file" name="artifact" multiple>
+    </div>
+    <div class="form-row">
+      <label for="local_path">或选择服务器本地产物</label>
+      {% if local_artifacts %}
+        <select id="local_path" name="local_path" multiple size="{{ [local_artifacts|length, 8]|min }}">
+          {% for item in local_artifacts %}
+            <option value="{{ item.path }}" {% if not item.usable %}disabled{% endif %}>
+              {{ item.name }}
+              {% if item.version %}· 版号 {{ item.version }}{% endif %}
+              {% if item.arch %}· {{ item.arch }}{% else %}· 架构未识别{% endif %}
+              {% if not item.usable %}（{{ item.reason }}）{% endif %}
+            </option>
+          {% endfor %}
+        </select>
+        <p class="hint">本地产物目录：<code>{{ config.artifact_dir }}</code></p>
+      {% else %}
+        <p class="hint">本地产物目录 <code>{{ config.artifact_dir }}</code> 中暂无可识别的产物。</p>
+      {% endif %}
+    </div>
+    <button type="submit">核验并提交</button>
+  </form>
+</section>
+
+<section class="card">
+  <div class="card-head">
+    <h2>版本状态</h2>
+    {% if current %}
+      <div class="current">
+        现行标签 <code>{{ tag }}</code> →
+        版本 <strong>{{ current.version }}</strong>
+        <a href="{{ url_for('download_tag_index', tag=tag) }}" download>下载索引</a>
+        <a href="{{ url_for('download_bundle') }}">下载完整布局</a>
+      </div>
+    {% else %}
+      <div class="current muted">标签 <code>{{ tag }}</code> 尚未发布</div>
+    {% endif %}
+  </div>
+
+  {% if versions %}
+  <table class="versions">
+    <thead>
+      <tr>
+        <th>版本</th>
+        {% for arch in arches %}<th>{{ arch }}</th>{% endfor %}
+        <th>状态</th>
+        <th>操作</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in versions %}
+      <tr class="{% if row.isCurrent %}is-current{% elif row.missing %}is-incomplete{% endif %}">
+        <td><a href="{{ url_for('version_detail', version=row.version) }}">{{ row.version }}</a></td>
+        {% for arch in arches %}
+          <td>
+            {% if row.arches[arch] %}
+              <span class="pill pill-ok">{{ arch }} ✓</span>
+            {% else %}
+              <span class="pill pill-missing">{{ arch }} 缺失</span>
+            {% endif %}
+          </td>
+        {% endfor %}
+        <td>
+          {% if row.isCurrent %}
+            <span class="state state-current">已发布</span>
+          {% elif row.missing %}
+            <span class="state state-incomplete">缺 {{ row.missing|join('、') }}</span>
+          {% elif row.belowCurrent %}
+            <span class="state state-below">低于现行版本，不回退</span>
+          {% elif row.publishError %}
+            <span class="state state-error">发布写入失败，沿用现行标签</span>
+          {% else %}
+            <span class="state state-ready">已齐待发布</span>
+          {% endif %}
+        </td>
+        <td class="actions">
+          <a href="{{ url_for('version_detail', version=row.version) }}">详情</a>
+          {% if row.complete and not row.isCurrent and not row.belowCurrent %}
+            <form method="post" action="{{ url_for('retry_publish', version=row.version) }}">
+              <button type="submit" class="link-button">重试发布</button>
+            </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+    <p class="hint">还没有任何已核验的产物。</p>
+  {% endif %}
+</section>
+{% endblock %}

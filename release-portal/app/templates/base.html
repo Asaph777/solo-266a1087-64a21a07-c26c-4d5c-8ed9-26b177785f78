@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}镜像发布{% endblock %} · {{ tag }}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><a href="{{ url_for('index') }}">镜像发布台</a></div>
+  <div class="meta">
+    <span class="tag">标签 <code>{{ tag }}</code></span>
+    <span class="arches">架构 {% for arch in arches %}<code>{{ arch }}</code>{% if not loop.last %} + {% endif %}{% endfor %}</span>
+  </div>
+</header>
+<main>
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      <ul class="flashes">
+        {% for category, message in messages %}
+          <li class="flash flash-{{ category }}">{{ message }}</li>
+        {% endfor %}
+      </ul>
+    {% endif %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+</main>
+<footer class="footer">
+  <span>本地 OCI 布局 · 每架构独立构建 · 标签仅向更高数字版号切换</span>
+</footer>
+</body>
+</html>
